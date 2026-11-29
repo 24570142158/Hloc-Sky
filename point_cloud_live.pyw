@@ -17,47 +17,14 @@ from tkinter import filedialog, messagebox, ttk
 
 ROOT = Path(__file__).resolve().parent
 USER32 = ct.WinDLL('user32', use_last_error=True)
-GDI32 = ct.WinDLL('gdi32', use_last_error=True)
 ENUM_CALLBACK = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 USER32.EnumWindows.argtypes = [ENUM_CALLBACK, wt.LPARAM]
 USER32.GetClientRect.argtypes = [wt.HWND, ct.POINTER(wt.RECT)]
-USER32.ClientToScreen.argtypes = [wt.HWND, ct.POINTER(wt.POINT)]
 USER32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ct.c_int]
 USER32.GetWindowThreadProcessId.argtypes = [wt.HWND, ct.POINTER(wt.DWORD)]
-USER32.WindowFromPoint.argtypes = [wt.POINT]
-USER32.WindowFromPoint.restype = wt.HWND
-USER32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
-USER32.GetAncestor.restype = wt.HWND
 USER32.SetProcessDpiAwarenessContext.argtypes = [wt.HANDLE]
 for name in ('IsWindow', 'IsWindowVisible', 'IsIconic'):
     getattr(USER32, name).argtypes = [wt.HWND]
-
-USER32.GetDC.argtypes = [wt.HWND]
-USER32.GetDC.restype = wt.HDC
-USER32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
-GDI32.CreateCompatibleDC.argtypes = [wt.HDC]
-GDI32.CreateCompatibleDC.restype = wt.HDC
-GDI32.SelectObject.argtypes = [wt.HDC, wt.HANDLE]
-GDI32.SelectObject.restype = wt.HANDLE
-GDI32.DeleteObject.argtypes = [wt.HANDLE]
-GDI32.DeleteDC.argtypes = [wt.HDC]
-GDI32.BitBlt.argtypes = [wt.HDC, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
-                       wt.HDC, ct.c_int, ct.c_int, wt.DWORD]
-GDI32.GdiFlush.argtypes = []
-
-
-class BitmapHeader(ct.Structure):
-    _fields_ = [
-        ('size', wt.DWORD), ('width', wt.LONG), ('height', wt.LONG), ('planes', wt.WORD),
-        ('bit_count', wt.WORD), ('compression', wt.DWORD), ('size_image', wt.DWORD),
-        ('x_pixels_per_meter', wt.LONG), ('y_pixels_per_meter', wt.LONG),
-        ('colors_used', wt.DWORD), ('colors_important', wt.DWORD),
-    ]
-
-
-GDI32.CreateDIBSection.argtypes = [wt.HDC, ct.POINTER(BitmapHeader), wt.UINT,
-                                 ct.POINTER(ct.c_void_p), wt.HANDLE, wt.DWORD]
-GDI32.CreateDIBSection.restype = wt.HANDLE
 
 BG = '#111614'
 PANEL = '#171d1a'
@@ -86,71 +53,18 @@ def windows():
     return dict(sorted(found.items(), key=lambda item: item[0].casefold()))
 
 
-def window_region(hwnd):
+def client_size(hwnd):
     if not USER32.IsWindow(hwnd):
         return None, '窗口已关闭'
     if USER32.IsIconic(hwnd) or not USER32.IsWindowVisible(hwnd):
         return None, '窗口已最小化或隐藏'
-    rect, origin = wt.RECT(), wt.POINT()
-    if not USER32.GetClientRect(hwnd, ct.byref(rect)) or not USER32.ClientToScreen(hwnd, ct.byref(origin)):
+    rect = wt.RECT()
+    if not USER32.GetClientRect(hwnd, ct.byref(rect)):
         return None, '无法读取窗口区域'
-    left, top = origin.x, origin.y
     width, height = rect.right, rect.bottom
     if width < 64 or height < 64:
         return None, '窗口区域太小'
-    for x, y in ((.15, .15), (.85, .15), (.5, .5), (.15, .85), (.85, .85)):
-        child = USER32.WindowFromPoint(wt.POINT(left + int(x * width), top + int(y * height)))
-        if child != hwnd and USER32.GetAncestor(child, 2) != hwnd:
-            return None, '窗口被遮挡或移出屏幕'
-    return (left, top, left + width, top + height), ''
-
-
-class WindowCapture:
-    """Copy the selected client rectangle into a reusable BGRA bitmap."""
-
-    def __init__(self):
-        self.screen = self.memory = self.bitmap = self.original = None
-        self.size = None
-
-    def close(self):
-        if self.memory:
-            if self.original:
-                GDI32.SelectObject(self.memory, self.original)
-            GDI32.DeleteDC(self.memory)
-        if self.bitmap:
-            GDI32.DeleteObject(self.bitmap)
-        if self.screen:
-            USER32.ReleaseDC(None, self.screen)
-        self.screen = self.memory = self.bitmap = self.original = None
-        self.size = None
-
-    def grab(self, region):
-        left, top, right, bottom = region
-        width, height = right - left, bottom - top
-        if self.size != (width, height):
-            self.close()
-            self.screen = USER32.GetDC(None)
-            if not self.screen:
-                raise ct.WinError(ct.get_last_error())
-            self.memory = GDI32.CreateCompatibleDC(self.screen)
-            if not self.memory:
-                raise ct.WinError(ct.get_last_error())
-            header = BitmapHeader(ct.sizeof(BitmapHeader), width, -height, 1, 32)
-            bits = ct.c_void_p()
-            self.bitmap = GDI32.CreateDIBSection(self.screen, ct.byref(header), 0, ct.byref(bits), None, 0)
-            if not self.bitmap:
-                raise ct.WinError(ct.get_last_error())
-            self.original = GDI32.SelectObject(self.memory, self.bitmap)
-            if not self.original:
-                raise ct.WinError(ct.get_last_error())
-            self.buffer = np.ctypeslib.as_array((ct.c_ubyte * (width * height * 4)).from_address(bits.value))
-            self.size = width, height
-        if not GDI32.BitBlt(self.memory, 0, 0, width, height, self.screen, left, top, 0x40CC0020):
-            error = ct.WinError(ct.get_last_error())
-            self.close()
-            raise error
-        GDI32.GdiFlush()
-        return cv2.cvtColor(self.buffer.reshape(height, width, 4), cv2.COLOR_BGRA2RGB)
+    return (width, height), ''
 
 
 def capture_loop(app):
@@ -164,6 +78,7 @@ def capture_loop(app):
             began = monotonic()
             selected = app.request
             if selected != source:
+                capture.close()
                 source = selected
                 samples.clear()
                 next_capture = began
@@ -173,8 +88,8 @@ def capture_loop(app):
 
             generation, hwnd, _ = selected
             try:
-                region, status = window_region(hwnd)
-                raw = capture.grab(region) if region is not None else None
+                size, status = client_size(hwnd)
+                raw = capture.grab(hwnd, size) if size is not None else None
                 if raw is None:
                     samples.clear()
                 else:
@@ -569,6 +484,7 @@ class App:
             return
         self.generation += 1
         # 把参考目录固定在本次截取请求中，避免切图后旧帧读到新地图。
+        self.root.attributes('-topmost', True)
         self.request = self.generation, hwnd, self.reference
         self.last_frame = None
         self.draw_preview()
@@ -582,6 +498,7 @@ class App:
 
     def stop(self):
         self.request = None
+        self.root.attributes('-topmost', False)
         self.generation += 1
         self.start_button.configure(state='normal')
         self.stop_button.configure(state='disabled')
@@ -647,6 +564,8 @@ def start_app():
 
 
 def load_dependencies():
+    global WindowCapture
+    from window_capture import WindowCapture
     global cv2, np, Image, ImageOps, ImageTk, FUSED, Localizer, TrackingSession, load_display_cloud
     import cv2
     import numpy as np

@@ -4,6 +4,7 @@ numpy
 scipy
 h5py
 opencv-python
+windows-capture==2.0.1; sys_platform == 'win32'
 pillow
 pycolmap==4.2.1
 tqdm
