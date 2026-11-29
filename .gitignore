@@ -1,0 +1,52 @@
+# Python environments, caches, and generated files
+__pycache__/
+*.py[cod]
+.venv/
+.hloc-env/
+.hloc-*/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local COLMAP binaries, plugins, vocabularies, and model weights
+bin/
+plugins/
+models/
+Hierarchical-Localization-master/
+*.db
+*.h5
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Reconstruction products and local datasets
+Preconstruction_*/
+reconstruction_*/
+test/
+gui-global/
+video_frames/*
+!video_frames/extract_frames.py
+!video_frames/extract_frames.bat
+!video_frames/requirements.txt
+!video_frames/README.md
+screenshot_localization/images/
+screenshot_localization/comparison/
+screenshot_localization/colmap_model/
+screenshot_localization/camera_poses.csv
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.ply
+
+# Local experiment outputs and recovery copies
+docs/backups/
+docs/records/
+.probe-tmp/
+.probe-dir/
+.work[0-9]*/
+tracking-benchmark-*/
+.work/
+.live-run/
+/COLMAP.bat
