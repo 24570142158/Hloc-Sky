@@ -1,0 +1,12 @@
+# Windows x64 base; install the GPU wheels and HLoc using docs/conda-deployment.md.
+name: hloc-sky
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - pip
+  - tk
+  - git
+  - setuptools
+  - wheel

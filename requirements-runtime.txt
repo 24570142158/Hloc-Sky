@@ -1,0 +1,11 @@
+# Install torch and torchvision first (see docs/conda-deployment.md).
+# Direct runtime requirements for the supported SuperPoint/NetVLAD/LightGlue pipeline.
+numpy
+scipy
+h5py
+opencv-python
+pillow
+pycolmap==4.2.1
+tqdm
+kornia>=0.6.11
+packaging
