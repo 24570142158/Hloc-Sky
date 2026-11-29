@@ -52,23 +52,17 @@ def working_set_mb():
     return pmc.WorkingSetSize / (1 << 20)
 
 
-class Prefetched:
-    """Stand-in for an h5py group whose datasets were already read (supports ref['x'][()])."""
+class TimedGroup:
+    """Time only requested datasets, so a GPU cache hit does not force disk reads."""
 
-    def __init__(self, data):
-        self._data = data
+    def __init__(self, group, name, recorder):
+        self.group, self.name, self.recorder = group, name, recorder
 
     def __getitem__(self, key):
-        value = self._data[key]
-        return _Cached(value)
-
-
-class _Cached:
-    def __init__(self, value):
-        self._value = value
-
-    def __getitem__(self, _):
-        return self._value
+        began = perf_counter()
+        value = self.group[key][()]
+        self.recorder.h5_read(self.name, (perf_counter() - began) * 1000)
+        return value
 
 
 class TimedFile:
@@ -85,10 +79,8 @@ class TimedFile:
     def __getitem__(self, key):
         began = perf_counter()
         group = self._real[key]
-        data = {'keypoints': group['keypoints'][()], 'descriptors': group['descriptors'][()],
-                'image_size': group['image_size'][()]}
         self._recorder.h5_read(key, (perf_counter() - began) * 1000)
-        return Prefetched(data)
+        return TimedGroup(group, key, self._recorder)
 
 
 class TimedH5py:
@@ -117,7 +109,11 @@ class Recorder:
     def h5_read(self, name, ms):
         if self.current is not None:
             self.current['h5_ms'] += ms
-            self.current['candidates'].append((name, ms))
+            values = self.current['candidates']
+            if values and values[-1][0] == name:
+                values[-1] = (name, values[-1][1] + ms)
+            else:
+                values.append((name, ms))
 
     def match(self, name, ms):
         if self.current is None:
@@ -136,12 +132,12 @@ class Recorder:
 
 def instrument(recorder):
     """Wrap Localizer methods at runtime; superpoint.h5 reads go through the shim."""
-    def timed_locate(self, rgb, center=None, cancelled=None):
+    def timed_locate(self, rgb, center=None, cancelled=None, **kwargs):
         if self.device == 'cuda':
             self.torch.cuda.synchronize()
         recorder.begin_call(None)
         began = perf_counter()
-        result = locate_original(self, rgb, center, cancelled)
+        result = locate_original(self, rgb, center, cancelled, **kwargs)
         if self.device == 'cuda':
             self.torch.cuda.synchronize()
         recorder.end_call(result is not None)

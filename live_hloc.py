@@ -1,6 +1,6 @@
 """In-memory HLoc localization and optical-flow updates for the live viewer."""
 
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
@@ -129,49 +129,74 @@ class Localizer:
         self.camera = next(iter(self.model.cameras.values()))
         self.images = {image.name: image for image in self.model.images.values()}
         self.netvlad = NetVLAD({}).eval().to(self.device)
-        self.superpoint = SuperPoint({'nms_radius': 3, 'max_keypoints': 1536}).eval().to(self.device)
-        self.lightglue = LightGlue(features='superpoint').eval().to(self.device)
+        profile = os.environ.get('HLOC_LIVE_PROFILE', 'auto')
+        if profile not in ('auto', 'baseline', 'dense'):
+            raise ValueError('HLOC_LIVE_PROFILE must be auto, baseline or dense')
+        self.dense = self.device == 'cuda' and profile != 'baseline'
+        detector = ({'nms_radius': 2, 'max_keypoints': 3072, 'keypoint_threshold': 0.002}
+                    if self.dense else {'nms_radius': 3, 'max_keypoints': 1536})
+        self.superpoint = SuperPoint(detector).eval().to(self.device)
+        self.lightglue = LightGlue(features='superpoint', mp=self.dense).eval().to(self.device)
         with h5py.File(self.reference / 'netvlad.h5', 'r') as store:
             self.names = list(store.keys())
             self.descriptors = self.tensor(np.stack([store[name]['global_descriptor'][()] for name in self.names]))
         self.centers = np.stack([self.images[name].projection_center() for name in self.names])
 
+        self.recent_ranks = ()
+        self.recent_at = -np.inf
+        self.reference_tensors = OrderedDict()
+        self.cache_bytes = 0
+
     def tensor(self, value):
         return self.torch.as_tensor(value, device=self.device, dtype=self.torch.float32)
 
-    def locate(self, rgb, center=None, cancelled=None):
+    def locate(self, rgb, center=None, cancelled=None, *, recovery=None):
         if cancelled is not None and cancelled.is_set():
             return None
         with self.torch.inference_mode():
-            return self._locate(rgb, center, cancelled)
+            return self._locate(rgb, center, cancelled, recovery)
 
-    def _locate(self, rgb, center, cancelled):
+    def retrieve(self, rgb, center):
         small = cv2.resize(rgb, (640, 360), interpolation=cv2.INTER_AREA)
         descriptor = self.netvlad({'image': self.tensor(small).permute(2, 0, 1)[None] / 255})['global_descriptor'][0]
         scores = self.descriptors @ descriptor
-        global_candidates = scores.topk(20).indices.cpu().tolist()
+        global_candidates = scores.topk(min(20, len(self.names))).indices.cpu().tolist()
         nearby_candidates = []
         if center is not None:
             distances = np.sum((self.centers - center) ** 2, axis=1)
             nearest = np.argsort(distances)[:40]
-            strongest = scores[nearest.tolist()].topk(5).indices.cpu().numpy()
+            strongest = scores[nearest.tolist()].topk(min(5, len(nearest))).indices.cpu().numpy()
             nearby_candidates = nearest[strongest].tolist()
-        if cancelled is not None and cancelled.is_set():
-            return None
+        return nearby_candidates, global_candidates
+
+    def _locate(self, rgb, center, cancelled, recovery):
+        # On the first attempt after loss, reuse recent views, not their old pose.
+        # If this cheap probe misses, the session performs full retrieval on a new frame.
+        probe = recovery == 'probe' and bool(self.recent_ranks) and monotonic() - self.recent_at < 2.0
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        gray = cv2.resize(gray, (960, 540), interpolation=cv2.INTER_AREA)
-        features = self.superpoint({'image': self.tensor(gray)[None, None] / 255})
-        xy = (features['keypoints'][0][None] + 0.5) * self.tensor([1280 / 960, 720 / 540]) - 0.5
+        if probe or not self.dense:
+            gray = cv2.resize(gray, (960, 540), interpolation=cv2.INTER_AREA)
+        with self.torch.autocast(device_type=self.device, enabled=self.dense):
+            features = self.superpoint({'image': self.tensor(gray)[None, None] / 255})
+        scale = self.tensor([1280 / gray.shape[1], 720 / gray.shape[0]])
+        xy = (features['keypoints'][0][None] + 0.5) * scale - 0.5
         query = {'keypoints': xy, 'descriptors': features['descriptors'][0].T[None],
                  'image_size': self.tensor([[1280, 720]])}
         xy = xy[0].cpu().numpy().astype(np.float64) + 0.5
         if len(xy) < 40:
             return None
 
+        if cancelled is not None and cancelled.is_set():
+            return None
+        groups = (self.recent_ranks,) if probe else self.retrieve(rgb, center)
+        checkpoints = (1, 3, 5, 10, 20) if self.dense else (1, 2, 5, 10, 20)
+        target = 220 if self.dense else 120
+        stop_after = 3 if self.dense else 5
         with h5py.File(self.reference / 'superpoint.h5', 'r') as store:
             matched_references = {}
-            for candidates in (nearby_candidates, global_candidates):
+            for candidates in groups:
                 matches = {}
+                best = None
                 for index, rank in enumerate(candidates, 1):
                     if cancelled is not None and cancelled.is_set():
                         return None
@@ -179,18 +204,43 @@ class Localizer:
                         matched_references[rank] = self.match_reference(store[self.names[rank]], self.images[self.names[rank]], query)
                     for key, score in matched_references[rank].items():
                         matches[key] = max(matches.get(key, 0.0), score)
-                    if index in (1, 2, 5, 10, 20):
+                    if index in checkpoints or (recovery and index == 2) or index == len(candidates):
                         estimate = self.estimate(xy, matches)
-                        if estimate is not None:
-                            coverage = cv2.contourArea(cv2.convexHull(estimate.pixels))
-                            if index >= 5 or (len(estimate.pixels) >= 120 and coverage >= 45_000):
-                                return estimate
+                        if not self.dense:
+                            best = estimate
+                        elif estimate is not None and (best is None or len(estimate.pixels) > len(best.pixels)):
+                            best = estimate
+                        if best is not None:
+                            coverage = cv2.contourArea(cv2.convexHull(best.pixels))
+                            if recovery or index >= stop_after or index == len(candidates) or (len(best.pixels) >= target and coverage >= 45_000):
+                                if cancelled is not None and cancelled.is_set():
+                                    return None
+                                used = candidates[:index]
+                                self.recent_ranks = tuple(sorted(used, key=lambda r: len(matched_references[r]), reverse=True)[:2])
+                                self.recent_at = monotonic()
+                                return best
         return None
 
     def match_reference(self, ref, image, query):
-        reference = {'keypoints': self.tensor(ref['keypoints'][()])[None],
-                     'descriptors': self.tensor(ref['descriptors'][()].T)[None],
-                     'image_size': self.tensor(ref['image_size'][()])[None]}
+        # Per-map LRU: repeated nearby views need neither HDF5 reads nor a new
+        # host-to-device transfer. Never preload the map onto a laptop GPU.
+        key = image.image_id
+        reference = self.reference_tensors.get(key)
+        if reference is None:
+            reference = {'keypoints': self.tensor(ref['keypoints'][()])[None],
+                         'descriptors': self.tensor(ref['descriptors'][()].T)[None],
+                         'image_size': self.tensor(ref['image_size'][()])[None]}
+            if self.device == 'cuda':
+                size = sum(t.numel() * t.element_size() for t in reference.values())
+                limit = 32 << 20
+                if size <= limit:
+                    while self.cache_bytes + size > limit:
+                        _, old = self.reference_tensors.popitem(last=False)
+                        self.cache_bytes -= sum(t.numel() * t.element_size() for t in old.values())
+                    self.reference_tensors[key] = reference
+                    self.cache_bytes += size
+        else:
+            self.reference_tensors.move_to_end(key)
         pred = self.lightglue({'image0': query, 'image1': reference})
         matches = {}
         for (pixel, feature), score in zip(pred['matches'][0].cpu().numpy(), pred['scores'][0].cpu().numpy()):
@@ -250,6 +300,7 @@ class TrackingSession:
         self.previous = None
         self.last_pose = None
         self.last_attempt = -np.inf
+        self.probe_on_loss = False
 
     def update(self, frame, localizer):
         self.sequence += 1
@@ -258,11 +309,14 @@ class TrackingSession:
         with self.history_lock:
             self.history.append((self.sequence, gray))
         if self.active is not None:
-            # Keep an in-flight map match alive when one optical-flow update
-            # fails.  Its result can still be replayed through the buffered
-            # frames and recover the track at the current image.
-            advanced = self.active.advance(self.previous, gray)
-            self.active = advanced
+            self.active = self.active.advance(self.previous, gray)
+            if self.active is None:
+                self.probe_on_loss = True
+                self.last_attempt = -np.inf
+                # A ready refresh can still rescue this frame. Stop a running
+                # pre-loss refresh at its next checkpoint rather than queueing.
+                if self.pending is not None and not self.pending.done():
+                    self.cancel_match()
 
         if self.pending is not None and self.pending.done():
             pending, cancelled = self.pending, self.cancelled
@@ -278,7 +332,7 @@ class TrackingSession:
             self.last_pose = self.active.pose
         point_count = len(self.active.pixels) if self.active is not None else 0
         if self.active is None:
-            interval = 0.20
+            interval = 0.0 if self.last_pose is not None else 0.20
         elif point_count < 160:
             interval = 0.20
         elif point_count < 240:
@@ -288,14 +342,17 @@ class TrackingSession:
         if self.pending is None and self.replay is None and now - self.last_attempt >= interval:
             self.last_attempt = now
             sequence = self.sequence
-            center = self.last_pose.inverse().translation if self.active is None and self.last_pose is not None else None
+            recovery = None
+            if self.active is None and self.last_pose is not None:
+                recovery = 'probe' if self.probe_on_loss else 'global'
+            self.probe_on_loss = False
             cancelled = self.cancelled = Event()
-            self.pending = self.executor.submit(self.match_and_replay, localizer, frame, center, sequence, gray, cancelled)
+            self.pending = self.executor.submit(self.match_and_replay, localizer, frame, sequence, gray, cancelled, recovery)
         self.previous = gray
         return self.active
 
-    def match_and_replay(self, localizer, frame, center, sequence, previous, cancelled):
-        estimate = localizer.locate(frame, center, cancelled)
+    def match_and_replay(self, localizer, frame, sequence, previous, cancelled, recovery):
+        estimate = localizer.locate(frame, cancelled=cancelled, recovery=recovery)
         while estimate is not None and not cancelled.is_set():
             with self.history_lock:
                 # 匹配结果属于请求帧；历史断开后不能把它当作当前帧的位姿。
@@ -350,5 +407,7 @@ class TrackingSession:
         self.cancel_match()
         self.active = None
         self.previous = None
+        self.last_pose = None
+        self.probe_on_loss = False
         with self.history_lock:
             self.history.clear()

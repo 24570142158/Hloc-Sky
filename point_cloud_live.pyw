@@ -299,8 +299,8 @@ class CloudView:
         self.reset()
 
     def reset(self):
-        # From -Y, +X points right and +Z points down on the screen.
-        self.view = np.array([[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]])
+        # Columns are screen-right, screen-down, toward-eye: right x down points away from the eye.
+        self.view = np.array([[-1., 0., 0.], [0., 0., -1.], [0., 1., 0.]])
         self.zoom = 1.0
         self.schedule()
 

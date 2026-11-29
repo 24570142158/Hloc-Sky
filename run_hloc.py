@@ -56,7 +56,11 @@ def main():
     mode.add_argument("--smoke", action="store_true", help="Localize held-out frames against a small reference subset.")
     parser.add_argument('--ply', type=Path, help='PLY associated with sparse/0 in the same directory.')
     parser.add_argument('--images', type=Path, help='Original images used to build the COLMAP model.')
+    parser.add_argument('--dense-map', action='store_true',
+                        help='Build a separate higher-density CUDA reference for --prepare --ply.')
     args = parser.parse_args()
+    if args.dense_map and not (args.prepare and args.ply):
+        parser.error('--dense-map requires --prepare --ply and --images')
 
     if args.ply and (not args.prepare or not args.images):
         parser.error('--ply requires --prepare and --images')
@@ -74,7 +78,15 @@ def main():
     local_conf = deepcopy(extract_features.confs["superpoint_aachen"])
     local_conf["model"]["max_keypoints"] = 2048
     local_conf["preprocessing"]["resize_max"] = 960
-    matcher_conf = match_features.confs["superpoint+lightglue"]
+    matcher_conf = deepcopy(match_features.confs["superpoint+lightglue"])
+    neighbors = 12
+    if args.dense_map:
+        if not torch.cuda.is_available():
+            parser.error('--dense-map requires CUDA; omit it for the baseline map')
+        local_conf['model'].update(max_keypoints=4096, nms_radius=2, keypoint_threshold=0.002)
+        local_conf['preprocessing']['resize_max'] = 1280
+        matcher_conf['model']['mp'] = True
+        neighbors = 20
     retrieval_conf = deepcopy(extract_features.confs["netvlad"])
     retrieval_conf["preprocessing"]["resize_max"] = 640
 
@@ -111,6 +123,10 @@ def main():
                 raise ValueError(f'Reference image differs from project record: {name}')
             image_digest.update(f'{name}\0{checksum}\n'.encode())
         cache_root = reference_cache
+        if args.dense_map:
+            # HLoc resumes existing HDF5 entries by image name, not by extractor settings.
+            recipe = json.dumps([local_conf, matcher_conf, neighbors], sort_keys=True)
+            image_digest.update(recipe.encode('utf-8'))
         build_id = image_digest.hexdigest()
         reference_cache = cache_root / 'builds' / build_id
         cloud, _ = load_display_cloud(args.ply)
@@ -157,7 +173,7 @@ def main():
     points_file = feature_model / "points3D.bin"
     if not points_file.is_file() or points_file.stat().st_size == 8:
         extract_features.main(local_conf, reference_images, feature_path=local_features, image_list=reference_names)
-        pairs_from_covisibility.main(model_path, reference_pairs, num_matched=12)
+        pairs_from_covisibility.main(model_path, reference_pairs, num_matched=neighbors)
         match_features.main(matcher_conf, reference_pairs, features=local_features, matches=reference_matches)
         triangulated = triangulation.main(feature_model, model_path, reference_images, reference_pairs, local_features, reference_matches)
     else:
@@ -170,7 +186,7 @@ def main():
     if args.prepare:
         if args.ply:
             (cache_root / 'ready').write_text(build_id + '\n', encoding='ascii')
-        print(f"Reference map ready: {feature_model}", flush=True)
+        print(f"Reference map ready: {feature_model} ({triangulated.num_points3D()} 3D points)", flush=True)
         return
 
     runs = CACHE / "runs"
